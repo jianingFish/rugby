@@ -1,0 +1,254 @@
+---
+title: "橄榄球队数据分析"
+author: "于佳宁"
+date: "2025-11-26"
+header-includes:
+  - \usepackage{ctex}
+output:
+  pdf_document:
+    includes:
+      keep_tex: yes
+    latex_engine: xelatex
+  word_document: default
+knitr:
+  opts_chunk:
+    warning: false
+    message: false
+---
+
+
+```{r}
+library(readxl)
+library(dplyr)
+library(mice)
+library(tidyr)
+library(ggplot2)
+# 解析时间字符串，如 8"12 → 8.12 秒
+parse_time <- function(x) {
+  x <- as.character(x)
+  x[x == ""] <- NA
+  clean <- gsub("[^0-9]", "", x)
+  ifelse(clean == "", NA, as.numeric(clean)/100)
+}
+
+# 对一个三列数据框做多重插补（norm + 残差）
+impute_three <- function(df3) {
+  imp <- mice(df3, method="norm", m=5, maxit=20, print=FALSE)
+  long <- complete(imp, action="long")
+
+  # 每个个体在 5 个插补版本中的均值
+  df_fill <- long %>%
+    group_by(.id) %>%
+    summarise(
+      carry = mean(carry),
+      pass  = mean(pass),
+      kick  = mean(kick)
+    ) %>%
+    arrange(as.numeric(.id))
+
+  return(df_fill)
+}
+
+# 计算 Mahalanobis 后 20% 阈值
+compute_bad20_threshold <- function(df3) {
+  X <- as.matrix(df3)
+  mu <- colMeans(X)
+  Sigma <- cov(X)
+  D <- sqrt(mahalanobis(X, center=mu, cov=Sigma))
+  q80 <- quantile(D, 0.8)
+
+  Sigma_inv <- solve(Sigma)
+  v_bad <- c(1,1,1)
+  norm_v_bad <- sqrt(t(v_bad) %*% Sigma_inv %*% v_bad)
+
+  x_bad20 <- as.numeric(mu + (q80 / norm_v_bad) * v_bad)
+
+  list(
+    mu = mu,
+    Sigma = Sigma,
+    D = D,
+    q80 = q80,
+    x_bad20 = x_bad20
+  )
+}
+
+# 根据三个 Z 打综合评分 + 排名
+rank_players <- function(df) {
+  Z <- scale(df[, c("carry","pass","kick")])
+  Z <- as.data.frame(Z)
+  colnames(Z) <- c("z_carry","z_pass","z_kick")
+
+  df2 <- cbind(df, Z)
+  df2$score <- rowMeans(df2[,c("z_carry","z_pass","z_kick")])
+
+  df2 <- df2 %>%
+    arrange(score) %>%
+    mutate(overall_rank = row_number())
+
+  return(df2)
+}
+
+# 热力图（分组）
+plot_heat <- function(df_ranked, group_size=15, title="热力图") {
+
+  df_ranked <- df_ranked %>%
+    arrange(overall_rank) %>%
+    mutate(
+      group = ceiling(overall_rank / group_size),
+      player_label = paste0(overall_rank, "号-", id)
+    )
+
+  heat_df <- df_ranked %>%
+    select(group, overall_rank, player_label,
+           z_carry, z_pass, z_kick) %>%
+    pivot_longer(
+      cols = starts_with("z_"),
+      names_to = "test",
+      values_to = "z_value"
+    )
+
+  heat_df$test <- factor(
+    heat_df$test,
+    levels = c("z_carry","z_pass","z_kick"),
+    labels = c("持球","跑动","触踢")
+  )
+
+  g <- ggplot(heat_df,
+              aes(x=test,
+                  y=factor(player_label, levels=rev(unique(player_label))),
+                  fill=z_value)) +
+    geom_tile(color="grey80") +
+    scale_fill_gradient2(low="blue", mid="white", high="red") +
+    labs(
+      x="测试项目",
+      y="队员（含综合排名）",
+      title=title
+    ) +
+    facet_wrap(~group, scales="free_y") +
+    theme_minimal() +
+    theme(
+      axis.text.y=element_text(size=6),
+      axis.text.x=element_text(size=8),
+      strip.text=element_text(size=10),
+      panel.spacing=unit(0.8,"lines")
+    )
+
+  print(g)
+}
+
+```
+
+```{r}
+raw <- read_excel("一级.xlsx")
+male_raw <- raw[,1:4]
+male_raw <- male_raw[-1,]
+colnames(male_raw) <- c("id","carry","pass","kick")
+
+male_num <- male_raw %>%
+  mutate(
+    carry = parse_time(carry),
+    pass  = parse_time(pass),
+    kick  = parse_time(kick)
+  )
+
+# 提取三项
+male_dat3 <- male_num[, c("carry","pass","kick")]
+
+# 插补
+male_fill_vals <- impute_three(male_dat3)
+
+# 合并回主表
+male_fill <- male_num
+male_fill$carry <- male_fill_vals$carry
+male_fill$pass  <- male_fill_vals$pass
+male_fill$kick  <- male_fill_vals$kick
+
+# 标记补全
+male_fill <- male_fill %>%
+  mutate(
+    carry_imputed = is.na(male_dat3$carry),
+    pass_imputed  = is.na(male_dat3$pass),
+    kick_imputed  = is.na(male_dat3$kick)
+  )
+
+write.csv(male_fill, "male_imputed.csv", row.names=FALSE)
+
+# 后 20% 阈值
+male_stats <- compute_bad20_threshold(male_fill[,c("carry","pass","kick")])
+
+# 综合排名
+male_ranked <- rank_players(male_fill)
+write.csv(male_ranked, "male_ranked.csv", row.names=FALSE)
+
+# 热力图
+plot_heat(male_ranked, group_size=15, title="男生整体表现热力图")
+
+```
+```{r}
+female_raw <- raw[,7:10]
+female_raw <- female_raw[-1,]
+colnames(female_raw) <- c("id","carry","pass","kick")
+
+female_num <- female_raw %>%
+  mutate(
+    carry = parse_time(carry),
+    pass  = parse_time(pass),
+    kick  = parse_time(kick)
+  )
+
+female_dat3 <- female_num[,c("carry","pass","kick")]
+
+# 插补
+female_fill_vals <- impute_three(female_dat3)
+
+female_fill <- female_num
+female_fill$carry <- female_fill_vals$carry
+female_fill$pass  <- female_fill_vals$pass
+female_fill$kick  <- female_fill_vals$kick
+
+female_fill <- female_fill %>%
+  mutate(
+    carry_imputed = is.na(female_dat3$carry),
+    pass_imputed  = is.na(female_dat3$pass),
+    kick_imputed  = is.na(female_dat3$kick)
+  )
+
+write.csv(female_fill, "female_imputed.csv", row.names=FALSE)
+
+# 后 20% 阈值
+female_stats <- compute_bad20_threshold(female_fill[,c("carry","pass","kick")])
+
+# 综合排名
+female_ranked <- rank_players(female_fill)
+write.csv(female_ranked, "female_ranked.csv", row.names=FALSE)
+
+# 热力图
+plot_heat(female_ranked, group_size=15, title="女生整体表现热力图")
+
+```
+```{r}
+male_bad20 <- data.frame(
+  metric = c("carry","pass","kick"),
+  team_mean = male_stats$mu,
+  bad20_threshold = male_stats$x_bad20
+)
+
+print(male_bad20)
+
+write.csv(male_bad20, "male_bad20_threshold.csv", row.names = FALSE)
+
+
+# -------- 女生 --------
+
+female_bad20 <- data.frame(
+  metric = c("carry","pass","kick"),
+  team_mean = female_stats$mu,
+  bad20_threshold = female_stats$x_bad20
+)
+
+print(female_bad20)
+
+write.csv(female_bad20, "female_bad20_threshold.csv", row.names = FALSE)
+```
+
+
